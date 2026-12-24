@@ -104,6 +104,10 @@ public class MainActivity extends Activity {
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
+        // Honor <meta name="viewport" content="width=device-width"> so phone
+        // portrait CSS breakpoints fire instead of WebView's desktop fallback.
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(false);

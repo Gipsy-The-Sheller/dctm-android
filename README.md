@@ -35,11 +35,11 @@ metadata, release/CI workflows and the Gitee release publishing script.
 Semantic version is stored in `version.properties`:
 
 ```properties
-VERSION_NAME=1.1.0
-VERSION_CODE=5
+VERSION_NAME=1.1.1
+VERSION_CODE=6
 ```
 
-Release tags must match `v<VERSION_NAME>` (for example `v1.1.0`).
+Release tags must match `v<VERSION_NAME>` (for example `v1.1.1`).
 `versionCode` must increase with every released APK.
 
 ## Build locally
