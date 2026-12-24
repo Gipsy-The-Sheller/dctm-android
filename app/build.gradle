@@ -1,0 +1,87 @@
+plugins {
+    id 'com.android.application'
+}
+
+def versionProps = new Properties()
+rootProject.file('version.properties').withInputStream { versionProps.load(it) }
+def appVersionName = versionProps.getProperty('VERSION_NAME', '1.0.0').trim()
+def appVersionCode = versionProps.getProperty('VERSION_CODE', '1').trim().toInteger()
+
+def releaseKeystore = System.getenv('ANDROID_KEYSTORE_PATH')
+def hasReleaseSigning = releaseKeystore != null && !releaseKeystore.trim().isEmpty()
+
+android {
+    namespace 'org.gipsythesheller.dctm'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "org.gipsythesheller.dctm"
+        minSdk 26
+        targetSdk 34
+        versionCode appVersionCode
+        versionName appVersionName
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    if (hasReleaseSigning) {
+        signingConfigs {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.core:core:1.13.1'
+}
+
+// Refresh the bundled static site before every build so the APK always carries
+// the current web UI and canonical JSON baseline. The site repository defaults
+// to a sibling "Gipsy-The-Sheller.github.io" checkout; override with
+// -PdctmSiteRepo=/path or DCTM_SITE_REPO=/path (used by CI).
+tasks.register('syncWebAssets', Exec) {
+    def siteRepo = project.findProperty('dctmSiteRepo')
+    if (siteRepo == null || siteRepo.toString().trim().isEmpty()) {
+        siteRepo = System.getenv('DCTM_SITE_REPO')
+    }
+    if (siteRepo == null || siteRepo.toString().trim().isEmpty()) {
+        def sibling = new File(rootProject.projectDir.parentFile, 'Gipsy-The-Sheller.github.io')
+        siteRepo = sibling.isDirectory() ? sibling.absolutePath : rootProject.projectDir.parentFile.absolutePath
+    }
+    def script = new File(siteRepo.toString(), 'scripts/build_android_assets.py')
+    def dest = new File(rootProject.projectDir, 'app/src/main/assets')
+    workingDir rootProject.projectDir
+    commandLine 'python', script.absolutePath, '--repo', siteRepo.toString(), '--dest', dest.absolutePath
+}
+
+tasks.named('preBuild') {
+    dependsOn 'syncWebAssets'
+}
