@@ -54,6 +54,7 @@ class GiteeClient:
         form: dict | None = None,
         body: bytes | None = None,
         content_type: str | None = None,
+        timeout: int = REQUEST_TIMEOUT,
     ) -> tuple[int, object]:
         url = API_BASE + path
         if query:
@@ -71,7 +72,7 @@ class GiteeClient:
             headers["Content-Type"] = content_type
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
                 status = resp.status
         except urllib.error.HTTPError as err:
@@ -230,28 +231,33 @@ class GiteeClient:
         body = head + file_path.read_bytes() + tail
         size = file_path.stat().st_size
         last_exc: BaseException | None = None
-        for attempt in range(1, self.retries + 1):
+        # Large APK uploads from overseas CI runners to Gitee can be slow;
+        # allow up to 15 minutes for a single upload before reconciling.
+        upload_timeout = 900
+        for attempt in range(1, 3):
             try:
-                _, data = self._request(
+                print(f"Uploading {filename} ({size} bytes; timeout {upload_timeout}s)…", flush=True)
+                _, data = self._request_once(
                     "POST",
                     self.repo_path(f"/releases/{release_id}/attach_files"),
                     body=body,
                     content_type=f"multipart/form-data; boundary={boundary}",
+                    timeout=upload_timeout,
                 )
                 return data if isinstance(data, dict) else {}
             except BaseException as e:  # noqa: BLE001 - reconcile ambiguous upload
                 last_exc = e
-                time.sleep(2 * attempt)
+                print(f"Upload attempt {attempt} failed: {e}", file=sys.stderr, flush=True)
+                time.sleep(3 * attempt)
                 try:
                     for att in self.list_attachments(release_id):
                         if att.get("name") == filename and att.get("size") in (None, size):
-                            print(f"Attachment {filename} already uploaded (reconciled after {e})")
+                            print(f"Attachment {filename} already uploaded (reconciled after {e})", flush=True)
                             return att
                 except Exception:
                     pass
-                if attempt < self.retries:
-                    print(f"Upload failed ({e}); retrying {attempt + 1}/{self.retries}…",
-                          file=sys.stderr)
+                if attempt < 2:
+                    print(f"Retrying upload of {filename}…", file=sys.stderr, flush=True)
                     continue
         assert last_exc is not None
         raise last_exc
