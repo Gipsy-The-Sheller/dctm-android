@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build/publish (e.g. v1.1.0)'
+        required: true
+        default: 'v1.1.0'
 
 permissions:
   contents: write
@@ -15,6 +21,7 @@ jobs:
       DCTM_SITE_REPO: ${{ github.workspace }}/site
       GITEE_OWNER: ZJXMolls
       GITEE_REPO: dctm-android
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Checkout Android source
         uses: actions/checkout@v4
@@ -52,11 +59,11 @@ jobs:
 
       - name: Verify tag matches version.properties
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
+          TAG="${RELEASE_TAG#v}"
           VERSION=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2)
           CODE=$(grep '^VERSION_CODE=' version.properties | cut -d= -f2)
           if [ "$TAG" != "$VERSION" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match VERSION_NAME=${VERSION}" >&2
+            echo "Tag ${RELEASE_TAG} does not match VERSION_NAME=${VERSION}" >&2
             exit 1
           fi
           case "$CODE" in ''|*[!0-9]*) echo "Invalid VERSION_CODE=${CODE}" >&2; exit 1;; esac
@@ -132,10 +139,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2)
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "dist/dctm-${VERSION}.apk" "dist/dctm-${VERSION}.apk.sha256" --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "dist/dctm-${VERSION}.apk" "dist/dctm-${VERSION}.apk.sha256" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" \
+            gh release create "$RELEASE_TAG" \
               "dist/dctm-${VERSION}.apk" "dist/dctm-${VERSION}.apk.sha256" \
               --title "DCTM Android ${VERSION}" \
               --notes-file dist/release-notes.md
@@ -147,7 +154,7 @@ jobs:
         run: |
           VERSION=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2)
           python scripts/publish_gitee_release.py \
-            --tag "$GITHUB_REF_NAME" \
+            --tag "$RELEASE_TAG" \
             --name "DCTM Android ${VERSION}" \
             --body-file dist/release-notes.md \
             --asset "dist/dctm-${VERSION}.apk" \

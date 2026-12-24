@@ -4,13 +4,17 @@
 Used by the Android release GitHub Actions workflow. Requires a Gitee personal
 access token (scope ``projects``) in the ``GITEE_TOKEN`` environment variable.
 The token is sent only in an Authorization header and is never printed.
+Network calls are retried, and ambiguous POST/upload outcomes are reconciled
+by re-reading the release/attachment list before failing.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import socket
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,6 +22,7 @@ import uuid
 from pathlib import Path
 
 API_BASE = "https://gitee.com/api/v5"
+REQUEST_TIMEOUT = 120
 
 
 class GiteeError(RuntimeError):
@@ -26,13 +31,21 @@ class GiteeError(RuntimeError):
         self.status = status
 
 
+def _is_transient(exc: BaseException) -> bool:
+    if isinstance(exc, GiteeError):
+        return False
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, socket.timeout,
+                            ConnectionError, OSError))
+
+
 class GiteeClient:
-    def __init__(self, token: str, owner: str, repo: str):
+    def __init__(self, token: str, owner: str, repo: str, retries: int = 3):
         self.token = token
         self.owner = owner
         self.repo = repo
+        self.retries = max(1, retries)
 
-    def _request(
+    def _request_once(
         self,
         method: str,
         path: str,
@@ -58,7 +71,7 @@ class GiteeClient:
             headers["Content-Type"] = content_type
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
                 raw = resp.read()
                 status = resp.status
         except urllib.error.HTTPError as err:
@@ -79,6 +92,42 @@ class GiteeClient:
             return status, json.loads(raw.decode("utf-8"))
         except Exception:
             return status, raw.decode("utf-8", "replace")
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: dict | None = None,
+        form: dict | None = None,
+        body: bytes | None = None,
+        content_type: str | None = None,
+    ) -> tuple[int, object]:
+        last_exc: BaseException | None = None
+        for attempt in range(1, self.retries + 1):
+            try:
+                return self._request_once(
+                    method, path, query=query, form=form, body=body,
+                    content_type=content_type,
+                )
+            except GiteeError as e:
+                # Retry idempotent methods / transient server-side failures only.
+                if e.status >= 500 and attempt < self.retries:
+                    last_exc = e
+                    time.sleep(2 * attempt)
+                    continue
+                raise
+            except BaseException as e:  # noqa: BLE001 - classify network failures
+                if _is_transient(e) and attempt < self.retries:
+                    last_exc = e
+                    print(f"Transient Gitee API error ({e}); retrying {attempt + 1}/{self.retries}…",
+                          file=sys.stderr)
+                    time.sleep(3 * attempt)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("unreachable")
 
     def repo_path(self, suffix: str = "") -> str:
         return f"/repos/{self.owner}/{self.repo}{suffix}"
@@ -113,33 +162,43 @@ class GiteeClient:
                     return
             raise
 
+    def _create_release_once(self, tag: str, name: str, body: str, target: str) -> dict:
+        _, data = self._request("POST", self.repo_path("/releases"), form={
+            "tag_name": tag,
+            "name": name,
+            "body": body,
+            "prerelease": "false",
+            "target_commitish": target,
+        })
+        return data if isinstance(data, dict) else {}
+
     def create_release(self, tag: str, name: str, body: str, target: str) -> dict:
         try:
-            _, data = self._request("POST", self.repo_path("/releases"), form={
-                "tag_name": tag,
-                "name": name,
-                "body": body,
-                "prerelease": "false",
-                "target_commitish": target,
-            })
-            return data if isinstance(data, dict) else {}
-        except GiteeError as e:
-            # Some Gitee API versions require the tag to exist beforehand.
-            if e.status in (400, 404, 422):
+            return self._create_release_once(tag, name, body, target)
+        except BaseException as e:  # noqa: BLE001 - reconcile ambiguous create
+            existing = None
+            try:
+                existing = self.get_release_by_tag(tag)
+            except Exception:
+                existing = None
+            if existing:
+                return existing
+            if isinstance(e, GiteeError) and e.status in (400, 404, 422):
+                # Some Gitee API versions require the tag to exist beforehand.
                 default_branch = self.get_repo().get("default_branch") or target
                 self.ensure_tag(tag, default_branch)
-                _, data = self._request("POST", self.repo_path("/releases"), form={
-                    "tag_name": tag,
-                    "name": name,
-                    "body": body,
-                    "prerelease": "false",
-                    "target_commitish": default_branch,
-                })
-                return data if isinstance(data, dict) else {}
+                try:
+                    return self._create_release_once(tag, name, body, default_branch)
+                except BaseException:
+                    existing = self.get_release_by_tag(tag)
+                    if existing:
+                        return existing
+                    raise
             raise
 
-    def update_release(self, release_id: int, name: str, body: str) -> dict:
+    def update_release(self, release_id: int, tag: str, name: str, body: str) -> dict:
         _, data = self._request("PATCH", self.repo_path(f"/releases/{release_id}"), form={
+            "tag_name": tag,
             "name": name,
             "body": body,
         })
@@ -169,13 +228,33 @@ class GiteeClient:
         ).encode("utf-8")
         tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
         body = head + file_path.read_bytes() + tail
-        _, data = self._request(
-            "POST",
-            self.repo_path(f"/releases/{release_id}/attach_files"),
-            body=body,
-            content_type=f"multipart/form-data; boundary={boundary}",
-        )
-        return data if isinstance(data, dict) else {}
+        size = file_path.stat().st_size
+        last_exc: BaseException | None = None
+        for attempt in range(1, self.retries + 1):
+            try:
+                _, data = self._request(
+                    "POST",
+                    self.repo_path(f"/releases/{release_id}/attach_files"),
+                    body=body,
+                    content_type=f"multipart/form-data; boundary={boundary}",
+                )
+                return data if isinstance(data, dict) else {}
+            except BaseException as e:  # noqa: BLE001 - reconcile ambiguous upload
+                last_exc = e
+                time.sleep(2 * attempt)
+                try:
+                    for att in self.list_attachments(release_id):
+                        if att.get("name") == filename and att.get("size") in (None, size):
+                            print(f"Attachment {filename} already uploaded (reconciled after {e})")
+                            return att
+                except Exception:
+                    pass
+                if attempt < self.retries:
+                    print(f"Upload failed ({e}); retrying {attempt + 1}/{self.retries}…",
+                          file=sys.stderr)
+                    continue
+        assert last_exc is not None
+        raise last_exc
 
 
 def main() -> int:
@@ -224,7 +303,7 @@ def main() -> int:
         if release:
             release_id = int(release.get("id"))
             print(f"Updating existing Gitee release {args.tag} (id={release_id})")
-            release = client.update_release(release_id, name, body) or release
+            release = client.update_release(release_id, args.tag, name, body) or release
         else:
             print(f"Creating Gitee release {args.tag}")
             release = client.create_release(args.tag, name, body, args.target)
